@@ -307,6 +307,7 @@ type Annotation = {
   sourceFile?: string;
   attributes?: Record<string, string>;
   frame?: import("../types").Annotation["frame"];
+  thread?: import("../types").ThreadMessage[];
   status: string;
   kind?: "feedback" | "placement" | "rearrange";
   placement?: {
@@ -348,6 +349,7 @@ function mapAnnotationForMcp(a: Annotation) {
     timestamp: a.timestamp,
     nearbyText: a.nearbyText,
     reactComponents: a.reactComponents,
+    ...(a.thread?.length ? { thread: a.thread } : {}),
     ...(a.sourceFile ? { sourceFile: a.sourceFile } : {}),
     ...(a.attributes ? { attributes: a.attributes } : {}),
     ...(a.frame ? { frame: a.frame } : {}),
@@ -532,6 +534,14 @@ function watchForAnnotations(
                   if (sessionId && event.sessionId !== sessionId) continue;
 
                   collect(event.payload as Annotation);
+                } else if (event.type === "thread.message" && event.sequence !== 0 && event.payload?.role === "human") {
+                  // A human reply reopens its note as pending; the message payload has
+                  // no annotation id, so re-read the pending list.
+                  if (sessionId && event.sessionId !== sessionId) continue;
+                  const pendingPath = sessionId ? `/sessions/${sessionId}/pending` : "/pending";
+                  void httpGet<PendingResponse>(pendingPath, controller.signal)
+                    .then((pending) => pending.annotations.forEach(collect))
+                    .catch(() => {});
                 }
               } catch {
                 // Ignore parse errors for individual events
@@ -733,6 +743,80 @@ export async function handleTool(name: string, args: unknown, signal?: AbortSign
 }
 
 // -----------------------------------------------------------------------------
+// Channel push (opt-in, AGENTATION_CHANNEL=1)
+// -----------------------------------------------------------------------------
+
+/**
+ * Push new annotations and human replies into the Claude Code session as
+ * `notifications/claude/channel` events, so the agent needs no watch loop.
+ * Reconnects with backoff; sequence 0 (history replay) events are ignored.
+ */
+function startChannelPush(server: Server): () => void {
+  let stopped = false;
+  let delay = 1000;
+  const seen = new Set<string>();
+  const push = (content: string, meta: Record<string, string>) =>
+    server.notification({ method: "notifications/claude/channel", params: { content, meta } }).catch(() => {});
+
+  const describe = (a: Annotation) => `"${a.element}"${a.sourceFile ? ` (${a.sourceFile})` : ""}`;
+
+  const onEvent = async (event: { type: string; sequence?: number; payload?: any }) => {
+    if (event.sequence === 0) return;
+    if (event.type === "annotation.created") {
+      const a = event.payload as Annotation;
+      if (!a?.id || seen.has(a.id)) return;
+      seen.add(a.id);
+      await push(`New annotation on ${describe(a)}: ${a.comment}`, {
+        kind: "annotation", annotation_id: a.id, session_id: a.sessionId,
+      });
+    } else if (event.type === "thread.message" && event.payload?.role === "human") {
+      // The message carries no annotation id; find the note that holds it.
+      const message = event.payload as { id: string; content: string };
+      if (seen.has(message.id)) return;
+      seen.add(message.id);
+      const pending = await httpGet<PendingResponse>("/pending").catch(() => undefined);
+      const a = pending?.annotations.find((n) => n.thread?.some((m) => m.id === message.id));
+      await push(`Reply on ${a ? describe(a) : "an annotation"}: ${message.content}`, {
+        kind: "reply", ...(a ? { annotation_id: a.id, session_id: a.sessionId } : {}),
+      });
+    }
+  };
+
+  const connect = async () => {
+    while (!stopped) {
+      try {
+        const headers: Record<string, string> = { Accept: "text/event-stream" };
+        if (apiKey) headers["x-api-key"] = apiKey;
+        const res = await fetch(`${httpBaseUrl}/events?agent=true`, { headers });
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        delay = 1000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!stopped) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            try { await onEvent(JSON.parse(line.slice(6))); } catch { /* ignore bad event */ }
+          }
+        }
+      } catch {
+        // HTTP server not up yet or connection dropped; retry below.
+      }
+      if (stopped) return;
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(delay * 2, 10000);
+    }
+  };
+  void connect();
+  return () => { stopped = true; };
+}
+
+// -----------------------------------------------------------------------------
 // Server
 // -----------------------------------------------------------------------------
 
@@ -745,6 +829,7 @@ export async function startMcpServer(baseUrl?: string): Promise<void> {
     setHttpBaseUrl(baseUrl);
   }
 
+  const channel = process.env.AGENTATION_CHANNEL === "1";
   const server = new Server(
     {
       name: "agentation",
@@ -753,7 +838,11 @@ export async function startMcpServer(baseUrl?: string): Promise<void> {
     {
       capabilities: {
         tools: {},
+        ...(channel ? { experimental: { "claude/channel": {} } } : {}),
       },
+      ...(channel ? {
+        instructions: 'New annotations and replies from the user arrive as <channel source="agentation" kind="annotation|reply" annotation_id=... session_id=...>. They are one-way: act on them, then use agentation_reply or agentation_resolve with the annotation_id. A reply reopens the note as pending, so agentation_get_all_pending shows its full thread.',
+      } : {}),
     }
   );
 
@@ -776,6 +865,7 @@ export async function startMcpServer(baseUrl?: string): Promise<void> {
   // Connect via stdio
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  if (channel) startChannelPush(server);
 
   // Log startup message with connection details
   const isRemote = httpBaseUrl.startsWith("https://") || (!httpBaseUrl.includes("localhost") && !httpBaseUrl.includes("127.0.0.1"));

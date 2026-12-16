@@ -500,6 +500,13 @@ const addThreadHandler: RouteHandler = async (req, res, params) => {
       return sendError(res, 400, "role and content are required");
     }
 
+    // A human reply reopens a note the agent had acknowledged, so it is listed as
+    // pending again. Done first so watchers woken by the message see it.
+    if (body.role === "human") {
+      const existing = getAnnotation(params.id);
+      if (existing?.status === "acknowledged") updateAnnotation(params.id, { status: "pending" });
+    }
+
     const annotation = addThreadMessage(params.id, body.role, body.content);
 
     if (!annotation) {

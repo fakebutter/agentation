@@ -19,13 +19,15 @@ let stop: (() => void) | undefined;
 let pending: boolean;
 const resolved = vi.fn();
 const fetcher = vi.fn();
-const start = () => { stop = subscribeSessionResolutions("http://local.test", "one", () => pending, resolved); };
+const threaded = vi.fn();
+const start = () => { stop = subscribeSessionResolutions("http://local.test", "one", () => pending, resolved, threaded); };
 
 beforeEach(() => {
   vi.useFakeTimers();
   Source.instances = [];
   pending = true;
   resolved.mockReset();
+  threaded.mockReset();
   fetcher.mockReset().mockResolvedValue(snapshot([]));
   vi.stubGlobal("EventSource", Source);
   vi.stubGlobal("fetch", fetcher);
@@ -131,4 +133,19 @@ it("keeps local feedback through HTTP failures and malformed events, then recove
   expect(resolved).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(10000);
   expect(resolved).toHaveBeenCalledOnce();
+});
+
+it("reports agent replies on open notes from the snapshot and live events", async () => {
+  const thread = [{ id: "m1", role: "agent", content: "Fixed in the header", timestamp: 1 }];
+  fetcher.mockResolvedValue(snapshot([
+    { id: "replied", status: "acknowledged", thread }, { id: "quiet", status: "pending", thread: [] },
+  ]));
+  start();
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(threaded.mock.calls.map(([note]) => note.id)).toEqual(["replied"]);
+  Source.instances[0].dispatchEvent(Object.assign(new Event("annotation.updated"), {
+    data: JSON.stringify({ payload: { id: "live", status: "pending", thread } }),
+  }));
+  expect(threaded.mock.calls.map(([note]) => note.id)).toEqual(["replied", "live"]);
+  expect(resolved).not.toHaveBeenCalled();
 });

@@ -3,6 +3,7 @@ import {
   useImperativeHandle,
   useLayoutEffect,
   useRef,
+  useState,
 } from "react";
 import type { Annotation } from "../../../types";
 import { useExitCompletion } from "../../../hooks/use-exit-completion";
@@ -24,6 +25,8 @@ type AnnotationCardProps = {
   lightMode: boolean;
   scrollY: number;
   onExited: () => void;
+  /** Sends a human reply to the note's thread; omitted when not synced. */
+  onReply?: (content: string) => Promise<void>;
 };
 
 /** One heading and note field persist from read-only preview through editing. */
@@ -40,12 +43,16 @@ export const AnnotationCard = forwardRef<
     lightMode,
     scrollY,
     onExited,
+    onReply,
   },
   ref,
 ) {
   const previous = useRef({ annotation, editorProps });
   const displayed = annotation ?? previous.current.annotation;
   const formProps = annotation ? editorProps : previous.current.editorProps;
+  const [reply, setReply] = useState("");
+  const [sending, setSending] = useState(false);
+  const [replyFailed, setReplyFailed] = useState(false);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<AnnotationEditorHandle>(null);
   const previousId = useRef<string>();
@@ -127,12 +134,27 @@ export const AnnotationCard = forwardRef<
     editing,
     scrollY,
     displayed?.comment,
+    displayed?.thread?.length,
   ]);
 
   useLayoutEffect(() => {
     if (editing && !exiting) editorRef.current?.focus();
   }, [editing, exiting, displayed?.id]);
   useExitCompletion(surfaceRef, exiting, onExited);
+  const sendReply = async () => {
+    const content = reply.trim();
+    if (!content || sending || !onReply) return;
+    setSending(true);
+    setReplyFailed(false);
+    try {
+      await onReply(content);
+      setReply("");
+    } catch {
+      setReplyFailed(true);
+    } finally {
+      setSending(false);
+    }
+  };
   useImperativeHandle(
     ref,
     () => ({
@@ -182,6 +204,45 @@ export const AnnotationCard = forwardRef<
         resetOnPreview={!editing}
         disabled={!editing || exiting}
       />
+      {displayed.thread?.length ? (
+        <ul className={styles.thread} aria-label="Replies">
+          {displayed.thread.map((message) => (
+            <li key={message.id} className={styles.message} data-role={message.role}>
+              <span className={styles.role}>
+                {message.role === "agent" ? "Agent" : "You"}
+              </span>
+              {message.content}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {onReply && editing && !exiting ? (
+        <div className={styles.reply}>
+          <textarea
+            className={styles.replyInput}
+            value={reply}
+            rows={2}
+            placeholder="Reply to the agent..."
+            aria-label="Reply to the agent"
+            onChange={(event) => setReply(event.target.value)}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void sendReply();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className={styles.replySend}
+            disabled={!reply.trim() || sending}
+            onClick={() => void sendReply()}
+          >
+            {replyFailed ? "Retry" : "Reply"}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 });

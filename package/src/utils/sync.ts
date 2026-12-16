@@ -105,6 +105,27 @@ export async function updateAnnotation(
 }
 
 /**
+ * Add a human reply to an annotation's thread. Returns the updated annotation.
+ */
+export async function addThreadMessage(
+  endpoint: string,
+  annotationId: string,
+  content: string
+): Promise<Annotation> {
+  const response = await fetch(`${endpoint}/annotations/${annotationId}/thread`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role: "human", content }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Failed to add reply: ${response.status}`);
+  }
+
+  return response.json();
+}
+
+/**
  * Delete an annotation from the server.
  */
 export async function deleteAnnotation(

@@ -7,6 +7,7 @@ export function subscribeSessionResolutions(
   sessionId: string,
   hasPending: () => boolean,
   onResolved: (annotation: Annotation) => void,
+  onThread?: (annotation: Annotation) => void,
 ) {
   let disposed = false;
   let disconnect: (() => void) | undefined;
@@ -14,8 +15,11 @@ export function subscribeSessionResolutions(
   let retryDelay = 1000;
   let request: AbortController | undefined;
   const apply = (annotation: Annotation) => {
-    if (!disposed && (annotation?.status === "resolved" || annotation?.status === "dismissed")) {
+    if (disposed) return;
+    if (annotation?.status === "resolved" || annotation?.status === "dismissed") {
       onResolved(annotation);
+    } else if (annotation?.thread?.length) {
+      onThread?.(annotation);
     }
   };
   const reconcile = async () => {

@@ -71,6 +71,7 @@ import {
   getSession,
   syncAnnotation,
   updateAnnotation as updateAnnotationOnServer,
+  addThreadMessage as addThreadMessageOnServer,
   deleteAnnotation as deleteAnnotationFromServer,
 } from "../../utils/sync";
 import { getReactComponentName } from "../../utils/react-detection";
@@ -1198,8 +1199,16 @@ function PageFeedbackToolbarForRoute({
         setExitingMarkers((prev) => new Set(prev).add(id));
       }
     };
+    // Agent replies arrive as thread messages on still-open annotations.
+    const mergeThread = ({ id, thread }: Annotation) => {
+      setAnnotations((prev) => {
+        const current = prev.find((a) => a.id === id);
+        if (!current || (current.thread?.length ?? 0) === (thread?.length ?? 0)) return prev;
+        return prev.map((a) => (a.id === id ? { ...a, thread } : a));
+      });
+    };
     const stop = subscribeSessionResolutions(endpoint, currentSessionId,
-      () => hasPendingFeedbackRef.current, remove);
+      () => hasPendingFeedbackRef.current, remove, mergeThread);
     return stop;
   }, [endpoint, mounted, currentSessionId]);
 
@@ -3668,7 +3677,18 @@ function PageFeedbackToolbarForRoute({
     else startEditAnnotation(annotation, trigger);
   }, [settings.markerClickBehavior, deleteAnnotation, startEditAnnotation, pendingExiting, finishPendingExit, editingAnnotation, editExiting]);
 
-  const cardAnnotation = editingAnnotation ?? (shouldShowMarkers && !pendingAnnotation && !isClearing
+  // The edit copy is a snapshot; take replies from the live annotation.
+  const editingWithThread = editingAnnotation
+    ? { ...editingAnnotation, thread: annotations.find(a => a.id === editingAnnotation.id)?.thread ?? editingAnnotation.thread }
+    : null;
+  const sendReply = useCallback(async (annotationId: string, content: string) => {
+    if (!endpoint) return;
+    const updated = await addThreadMessageOnServer(
+      endpoint, serverIds.current.get(annotationId) ?? annotationId, content);
+    setAnnotations((prev) => prev.map((a) => (a.id === annotationId ? { ...a, thread: updated.thread } : a)));
+  }, [endpoint]);
+
+  const cardAnnotation = editingWithThread ?? (shouldShowMarkers && !pendingAnnotation && !isClearing
     ? annotations.find(a => a.id === hoveredMarkerId && !exitingMarkers.has(a.id)) : null);
 
   const freezeLabel = isFrozen ? "Resume animations" : "Pause animations";
@@ -4766,13 +4786,14 @@ function PageFeedbackToolbarForRoute({
           )}
           <AnnotationCard
             ref={editPopupRef}
-            annotation={cardAnnotation ? projectFrameAnnotation(cardAnnotation) ?? editingAnnotation : null}
+            annotation={cardAnnotation ? projectFrameAnnotation(cardAnnotation) ?? cardAnnotation : null}
             editing={!!editingAnnotation}
             exiting={editExiting}
             restorePreview={restoreEditPreview}
             scrollY={scrollY}
             lightMode={!isDarkMode}
             onExited={finishEditExit}
+            onReply={endpoint && cardAnnotation ? (content) => sendReply(cardAnnotation.id, content) : undefined}
             editorProps={cardAnnotation ? {
               element: cardAnnotation.element,
               selectedText: cardAnnotation.selectedText,
